@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <string>
 
+#include "case/case_db.h"
+
 // 哇哦~欢迎来到超可爱的数据模型类小窝窝呀
 // 这里就是 Model 小管家的大本营，负责和安卓设备说悄悄话，
 // 把设备里的宝贝数据都小心翼翼地搬回我们的电脑上哟~
@@ -24,6 +26,12 @@ class Model {
     bool quiet_ = false;
     // 最近一次 runSystem 是否成功(证据写入前的成败依据)
     bool lastCommandSucceeded_ = true;
+    // 案件上下文(--case/--officer/--unit,写入 manifest/custody)
+    std::string caseNumber_;
+    std::string officer_;
+    std::string unit_;
+    // 现场快筛抓到的设备指纹(串并案登记/查询用)
+    casedb::DeviceFingerprint lastFingerprint_;
 
     // 命令字符串预处理:首个 "adb " 后插入 -s 前缀,并全局 "Datas" → outputRoot_
     std::string prepareCommand(const std::string& rawCommand) const;
@@ -51,6 +59,9 @@ class Model {
     void SetOutputRoot(const std::string& outputRoot);
     // 安静模式开关(CLI/--json 时开启)
     void SetQuiet(bool quiet);
+    // 设置案件上下文(写入 manifest/custody)
+    void SetCaseContext(const std::string& caseNumber,
+                        const std::string& officer, const std::string& unit);
     // 设备是否在线(adb get-state == device)
     [[nodiscard]] bool IsDeviceOnline();
     // 最近一次 runSystem 是否成功
@@ -149,6 +160,23 @@ class Model {
 
     // 微信提取小魔法师：把微信数据从 /sdcard 或 /data/data 搬出来哟
     void Extract微信();
+
+    // --- 现场快筛与扩展取证(1.2 起) ---
+
+    // 现场快筛:5 分钟内产出办案关键信息(指纹/锁屏/root/电量/账户/
+    // 最近通话短信/WiFi AP + 远程擦除隔离清单),写 Datas/Triage/
+    void Triage();
+
+    // 最近一次 Triage 抓到的设备指纹(串并案登记/查询用)
+    [[nodiscard]] casedb::DeviceFingerprint GetLastFingerprint() const;
+
+    // 应用安装历史:解析 `dumpsys package packages` 的首次安装/最近更新时间,
+    // 写 Datas/AppHistory/app_install_history.csv;root 可用时附带提取
+    // USB 连接历史(usb_device_manager.xml)
+    void DumpAppHistory();
+
+    // 设备屏幕录制(单次上限 180 秒,自动分块),产物拉取到 Datas/ScreenRecord/
+    void RecordScreen(int totalSeconds);
 };
 
 #endif

@@ -25,8 +25,24 @@ add_executable(phone_forensic
         src/view/view.h
         src/evidence/evidence.cc
         src/evidence/evidence.h
+        src/case/case_db.cc
+        src/case/case_db.h
+        src/analysis/keyword_scan.cc
+        src/analysis/keyword_scan.h
+        src/analysis/privacy_apps.cc
+        src/analysis/privacy_apps.h
+        src/analysis/container_scan.cc
+        src/analysis/container_scan.h
+        src/analysis/hash_match.cc
+        src/analysis/hash_match.h
+        src/analysis/timeline.cc
+        src/analysis/timeline.h
+        src/report/report.cc
+        src/report/report.h
         src/util/sha256.cc
         src/util/sha256.h
+        src/util/sm3.cc
+        src/util/sm3.h
         src/util/json.cc
         src/util/json.h
         src/util/args.cc

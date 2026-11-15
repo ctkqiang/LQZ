@@ -2,6 +2,7 @@
 // 这里就像是一个充满魔法的数据小窝窝，每一行代码都像是小仙子在翩翩起舞呢，可一定要好好疼爱每一个字节哟~
 #include "model.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -10,10 +11,12 @@
 #include <fstream>
 #include <iostream>
 #include <regex>
+#include <sstream>
 #include <string_view>
 #include <vector>
 
 #include "evidence/evidence.h"
+#include "util/json.h"
 #include "util/sha256.h"
 #include "version.h"
 
@@ -764,6 +767,9 @@ bool Model::RecordEvidence(const std::string& command, std::string& errorOut,
     meta.toolVersion = LQZ_VERSION_STRING;
     meta.serial = serial_;
     meta.deviceModel = connectedDeviceModelName;
+    meta.caseNumber = caseNumber_;
+    meta.officer = officer_;
+    meta.unit = unit_;
 
     std::vector<evidence::ArtifactInfo> artifacts;
     if (!evidence::WriteManifest(outputRoot_, meta, artifacts, errorOut)) {
@@ -814,4 +820,216 @@ int Model::runSystem(const std::string& command) {
     const int exitCode = std::system(prepareCommand(command).c_str());
     lastCommandSucceeded_ = (exitCode == 0);
     return exitCode;
+}
+
+// --- 现场快筛与扩展取证(1.2 起) ---
+
+namespace {
+
+// 去掉首尾空白(含换行/回车)
+std::string TrimText(std::string text) {
+    const auto isSpace = [](char c) {
+        return c == ' ' || c == '\n' || c == '\r' || c == '\t';
+    };
+    while (!text.empty() && isSpace(text.front())) text.erase(text.begin());
+    while (!text.empty() && isSpace(text.back())) text.pop_back();
+    return text;
+}
+
+// 提取文本中第一个长度在 [minLen,maxLen] 的连续数字串(IMEI/ICCID 粗提取,
+// 仅供串并案登记;现代设备常限制读取,取不到时该字段留空)
+std::string ExtractDigitRun(const std::string& text, std::size_t minLen,
+                            std::size_t maxLen) {
+    std::string run;
+    for (char c : text) {
+        if (c >= '0' && c <= '9') {
+            run.push_back(c);
+        } else {
+            if (run.size() >= minLen && run.size() <= maxLen) return run;
+            run.clear();
+        }
+    }
+    if (run.size() >= minLen && run.size() <= maxLen) return run;
+    return "";
+}
+
+bool WriteTextFile(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream file(path, std::ios::binary);
+    if (!file) return false;
+    file << text;
+    return static_cast<bool>(file);
+}
+
+}  // namespace
+
+// 设置案件上下文:写入 manifest/custody,作为证据与案件的关联锚点
+void Model::SetCaseContext(const std::string& caseNumber,
+                           const std::string& officer, const std::string& unit) {
+    caseNumber_ = caseNumber;
+    officer_ = officer;
+    unit_ = unit;
+}
+
+casedb::DeviceFingerprint Model::GetLastFingerprint() const {
+    return lastFingerprint_;
+}
+
+// 现场快筛:优先拿到办案最需要的答案(谁/谁联系过/在哪/锁没锁/有没有 root),
+// 全部产物落入 Datas/Triage/ 并进入证据链
+void Model::Triage() {
+    lastFingerprint_ = casedb::DeviceFingerprint{};
+    const std::filesystem::path dir = preparePath("Datas/Triage");
+    std::filesystem::create_directories(dir);
+
+    // 采集 + 落盘一体:执行命令、写日志文件并返回输出文本
+    auto capture = [&](const std::string& adbCommand, const std::string& fileName,
+                       std::string* outText) {
+        const std::string text = executeCommand(adbCommand);
+        WriteTextFile(dir / fileName, text);
+        if (outText != nullptr) *outText = text;
+    };
+
+    // 设备指纹(取到多少记多少,并注明限制)
+    std::string serialText;
+    capture("adb shell getprop ro.serialno", "serial.log", &serialText);
+    lastFingerprint_.serial = TrimText(serialText);
+
+    std::string idsText;
+    capture("adb shell dumpsys iphonesubinfo", "device_ids.log", &idsText);
+    lastFingerprint_.imei = ExtractDigitRun(idsText, 14, 16);   // IMEI 14-16 位
+    lastFingerprint_.iccid = ExtractDigitRun(idsText, 19, 20);  // ICCID 19-20 位
+    lastFingerprint_.model = connectedDeviceModelName;
+
+    util::JsonWriter w(true);
+    w.BeginObject();
+    w.Key("imei");
+    w.String(lastFingerprint_.imei);
+    w.Key("meid");
+    w.String(lastFingerprint_.meid);
+    w.Key("iccid");
+    w.String(lastFingerprint_.iccid);
+    w.Key("serial");
+    w.String(lastFingerprint_.serial);
+    w.Key("model");
+    w.String(lastFingerprint_.model);
+    w.Key("note");
+    w.String("现代 Android 常限制 IMEI/MEID/ICCID 读取;空值不代表设备无此标识");
+    w.EndObject();
+    WriteTextFile(dir / "fingerprint.json", w.Take() + "\n");
+
+    // 状态快照
+    capture("adb shell dumpsys battery", "battery.log", nullptr);
+    capture("adb shell dumpsys window | grep -i keyguard", "lock_state.log",
+            nullptr);
+    capture("adb shell su -c id", "root_status.log", nullptr);
+    capture("adb shell dumpsys account | grep -i account", "accounts.log",
+            nullptr);
+    capture("adb shell content query --uri content://call_log/calls "
+            "--projection date,number,duration,type",
+            "recent_calls.log", nullptr);
+    capture("adb shell content query --uri content://sms "
+            "--projection date,address,body",
+            "recent_sms.log", nullptr);
+    capture("adb shell dumpsys wifi | grep -iE 'ssid|bssid'", "wifi_aps.log",
+            nullptr);
+    capture("adb shell getprop | grep -E "
+            "'ro.product.model|ro.build.version.release|ro.build.fingerprint'",
+            "build_info.log", nullptr);
+
+    // 远程擦除隔离清单(现场必读,防止嫌疑方远程抹除设备)
+    WriteTextFile(dir / "isolation_checklist.txt",
+                  "现场设备隔离清单(防远程擦除)\n"
+                  "================================\n"
+                  "1. 立即开启飞行模式或放入屏蔽袋(法拉第袋)\n"
+                  "2. 取出 SIM 卡(切断蜂窝网络)\n"
+                  "3. 关闭 WiFi / 蓝牙 / 热点\n"
+                  "4. 保持设备供电(断电会触发全盘加密锁屏)\n"
+                  "5. 若已解锁,禁用自动锁屏(显示 → 休眠 → 永不)\n"
+                  "6. 记录设备时钟与标准时间的偏差(见 dump-system)\n"
+                  "7. 全程视频录像,保证取证过程可回溯\n");
+}
+
+// 应用安装历史:单次全量 dumpsys 后本地解析(逐包查询会执行数百次子进程)
+void Model::DumpAppHistory() {
+    const std::filesystem::path dir = preparePath("Datas/AppHistory");
+    std::filesystem::create_directories(dir);
+
+    const std::string dumpsysText =
+        executeCommand("adb shell dumpsys package packages");
+    WriteTextFile(dir / "packages_dumpsys.log", dumpsysText);
+
+    // 解析:Package [xxx] 块内的 firstInstallTime/lastUpdateTime
+    // (yyyy-MM-dd HH:mm:ss,设备本地时间;值为负时跳过)
+    std::ostringstream csv;
+    csv << "package,event,when\n";
+    std::istringstream stream(dumpsysText);
+    std::string line;
+    std::string currentPackage;
+    std::string firstInstall;
+    std::string lastUpdate;
+    auto flushPackage = [&]() {
+        if (currentPackage.empty()) return;
+        if (!firstInstall.empty() && firstInstall[0] != '-') {
+            csv << currentPackage << ",install," << firstInstall << "\n";
+        }
+        if (!lastUpdate.empty() && lastUpdate[0] != '-') {
+            csv << currentPackage << ",update," << lastUpdate << "\n";
+        }
+    };
+    while (std::getline(stream, line)) {
+        const auto packagePos = line.find("Package [");
+        if (packagePos != std::string::npos) {
+            flushPackage();
+            const auto endPos = line.find(']', packagePos);
+            currentPackage =
+                (endPos == std::string::npos)
+                    ? ""
+                    : line.substr(packagePos + 9, endPos - packagePos - 9);
+            firstInstall.clear();
+            lastUpdate.clear();
+            continue;
+        }
+        const auto firstPos = line.find("firstInstallTime=");
+        if (firstPos != std::string::npos) {
+            firstInstall = TrimText(line.substr(firstPos + 17, 19));
+            continue;
+        }
+        const auto lastPos = line.find("lastUpdateTime=");
+        if (lastPos != std::string::npos) {
+            lastUpdate = TrimText(line.substr(lastPos + 15, 19));
+        }
+    }
+    flushPackage();
+    WriteTextFile(dir / "app_install_history.csv", csv.str());
+
+    // root 可用时:USB 连接历史(曾连接过的设备,串并案线索)
+    runSystem(
+        "adb shell su -c cat /data/system/usb_device_manager.xml "
+        "> Datas/AppHistory/usb_device_manager.xml "
+        "2> Datas/AppHistory/usb_history_error.log");
+}
+
+// 设备屏幕录制:单次 screenrecord 上限 180 秒,自动分块;产物进入证据链。
+// adb 过程输出重定向,保证 --json 的 stdout 纯净
+void Model::RecordScreen(int totalSeconds) {
+    const std::filesystem::path dir = preparePath("Datas/ScreenRecord");
+    std::filesystem::create_directories(dir);
+#ifdef _WIN32
+    const std::string quiet = " > nul 2>&1";
+#else
+    const std::string quiet = " > /dev/null 2>&1";
+#endif
+    int remaining = std::max(1, totalSeconds);
+    int chunkIndex = 1;
+    while (remaining > 0) {
+        const int limit = std::min(remaining, 180);
+        const std::string remote =
+            "/sdcard/lqz_screen_" + std::to_string(chunkIndex) + ".mp4";
+        runSystem("adb shell screenrecord --time-limit " +
+                  std::to_string(limit) + " " + remote + quiet);
+        runSystem("adb pull " + remote + " Datas/ScreenRecord/" + quiet);
+        runSystem("adb shell rm " + remote + quiet);
+        remaining -= limit;
+        ++chunkIndex;
+    }
 }

@@ -37,12 +37,62 @@ int ParseArgs(int argc, char* argv[], ParsedArgs& out, std::string& error) {
             out.serial = argv[++i];
             continue;
         }
-        if (!positionalOnly && (arg == "-o" || arg == "--output")) {
+        // -i 为 --output 的分析场景别名(scan-keywords/report 等以提取目录为输入)
+        if (!positionalOnly && (arg == "-o" || arg == "--output" ||
+                                arg == "-i")) {
             if (i + 1 >= argc) {
                 error = "选项 " + arg + " 缺少参数";
                 return 1;
             }
             out.outputDir = argv[++i];
+            continue;
+        }
+        if (!positionalOnly && arg == "--case") {
+            if (i + 1 >= argc) {
+                error = "选项 --case 缺少参数";
+                return 1;
+            }
+            out.caseNumber = argv[++i];
+            continue;
+        }
+        if (!positionalOnly && arg == "--officer") {
+            if (i + 1 >= argc) {
+                error = "选项 --officer 缺少参数";
+                return 1;
+            }
+            out.officer = argv[++i];
+            continue;
+        }
+        if (!positionalOnly && arg == "--unit") {
+            if (i + 1 >= argc) {
+                error = "选项 --unit 缺少参数";
+                return 1;
+            }
+            out.unit = argv[++i];
+            continue;
+        }
+        if (!positionalOnly && arg == "--dict") {
+            if (i + 1 >= argc) {
+                error = "选项 --dict 缺少参数";
+                return 1;
+            }
+            out.dictPath = argv[++i];
+            continue;
+        }
+        if (!positionalOnly && arg == "--hash-list") {
+            if (i + 1 >= argc) {
+                error = "选项 --hash-list 缺少参数";
+                return 1;
+            }
+            out.hashListPath = argv[++i];
+            continue;
+        }
+        if (!positionalOnly && arg == "--tsa") {
+            if (i + 1 >= argc) {
+                error = "选项 --tsa 缺少参数";
+                return 1;
+            }
+            out.tsaUrl = argv[++i];
             continue;
         }
         // 长标志 "--flag=value" 形式
@@ -52,6 +102,30 @@ int ParseArgs(int argc, char* argv[], ParsedArgs& out, std::string& error) {
         }
         if (!positionalOnly && arg.starts_with("--output=")) {
             out.outputDir = arg.substr(9);
+            continue;
+        }
+        if (!positionalOnly && arg.starts_with("--case=")) {
+            out.caseNumber = arg.substr(7);
+            continue;
+        }
+        if (!positionalOnly && arg.starts_with("--officer=")) {
+            out.officer = arg.substr(10);
+            continue;
+        }
+        if (!positionalOnly && arg.starts_with("--unit=")) {
+            out.unit = arg.substr(7);
+            continue;
+        }
+        if (!positionalOnly && arg.starts_with("--dict=")) {
+            out.dictPath = arg.substr(7);
+            continue;
+        }
+        if (!positionalOnly && arg.starts_with("--hash-list=")) {
+            out.hashListPath = arg.substr(12);
+            continue;
+        }
+        if (!positionalOnly && arg.starts_with("--tsa=")) {
+            out.tsaUrl = arg.substr(6);
             continue;
         }
         // 其他 "-" 开头一律视为未知选项

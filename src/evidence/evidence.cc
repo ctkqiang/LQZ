@@ -9,6 +9,7 @@
 
 #include "util/json.h"
 #include "util/sha256.h"
+#include "util/sm3.h"
 #include "version.h"
 
 namespace evidence {
@@ -17,9 +18,12 @@ namespace {
 constexpr std::size_t kSha256HexLength = 64;
 constexpr std::size_t kGenesisPrevHashLength = 64;
 
-// 固定键顺序序列化 custody 记录(不含 hash 字段,由调用方补行尾)。
+// 固定键顺序序列化 custody 记录(canonical 部分,不含尾部字段)。
 // 键序:index, prev_hash, timestamp_utc, event_type, operator, tool_version,
-//       command, serial, device_model, manifest_sha256, artifacts
+//       command, serial, device_model, manifest_sha256, artifacts,
+//       case_number, officer, unit
+// 尾部字段 record_sm3 与 hash 由调用方以 AppendTailFields 补入,
+// 二者均不参与 canonical(与 hash 同理,避免循环依赖)。
 std::string SerializeCustodyRecord(std::int64_t index,
                                    const std::string& prevHash,
                                    const std::string& timestampUtc,
@@ -30,7 +34,10 @@ std::string SerializeCustodyRecord(std::int64_t index,
                                    const std::string& serial,
                                    const std::string& deviceModel,
                                    const std::string& manifestSha256,
-                                   const std::vector<ArtifactInfo>& artifacts) {
+                                   const std::vector<ArtifactInfo>& artifacts,
+                                   const std::string& caseNumber,
+                                   const std::string& officer,
+                                   const std::string& unit) {
     util::JsonWriter w(false);  // 紧凑:单行
     w.BeginObject();
     w.Key("index");
@@ -64,6 +71,12 @@ std::string SerializeCustodyRecord(std::int64_t index,
         w.EndObject();
     }
     w.EndArray();
+    w.Key("case_number");
+    w.String(caseNumber);
+    w.Key("officer");
+    w.String(officer);
+    w.Key("unit");
+    w.String(unit);
     w.EndObject();
     return w.Take();
 }
@@ -74,13 +87,25 @@ std::string ComputeRecordHash(const std::string& prevHash,
     return util::Sha256Hex(prevHash + "|" + canonical);
 }
 
-// 给 canonical(以 '}' 结尾的紧凑 JSON)补上 hash 字段形成完整记录行
-std::string AppendHashField(const std::string& canonical,
-                            const std::string& hash) {
+// 给 canonical(以 '}' 结尾的紧凑 JSON)补上尾部字段形成完整记录行:
+// "...,\"record_sm3\":\"<sm3>\",\"hash\":\"<hash>\"}"
+// record_sm3 与 hash 均不参与 canonical(避免循环依赖),恒位于行尾。
+std::string AppendTailFields(const std::string& canonical,
+                             const std::string& recordSm3,
+                             const std::string& hash) {
     std::string line = canonical;
     line.pop_back();  // 去尾 '}'
+    if (!recordSm3.empty()) {
+        line += ",\"record_sm3\":\"" + recordSm3 + "\"";
+    }
     line += ",\"hash\":\"" + hash + "\"}";
     return line;
+}
+
+// SM3 双哈希锚点:sm3_hex(prev_hash + "|" + canonical)
+std::string ComputeRecordSm3(const std::string& prevHash,
+                             const std::string& canonical) {
+    return util::Sm3Hex(prevHash + "|" + canonical);
 }
 
 bool ReadFileContent(const std::filesystem::path& path, std::string& out) {
@@ -148,16 +173,15 @@ std::string FormatSystemTime(const std::chrono::system_clock::time_point& tp) {
 
 }  // namespace
 
-bool WriteManifest(const std::filesystem::path& outDir,
-                   const ManifestMeta& meta,
-                   std::vector<ArtifactInfo>& outArtifacts,
-                   std::string& errorOut) {
+bool CollectArtifacts(const std::filesystem::path& outDir,
+                      std::vector<ArtifactInfo>& outArtifacts,
+                      std::string& errorOut) {
+    outArtifacts.clear();
     if (!std::filesystem::exists(outDir)) {
         errorOut = "输出目录不存在: " + outDir.string();
         return false;
     }
 
-    std::vector<ArtifactInfo> artifacts;
     for (std::filesystem::recursive_directory_iterator it(
              outDir, std::filesystem::directory_options::skip_permission_denied),
          end;
@@ -174,17 +198,32 @@ bool WriteManifest(const std::filesystem::path& outDir,
             errorOut = hashError;
             return false;
         }
+        const std::string sm3 = util::Sm3FileHex(it->path().string(), hashError);
+        if (sm3.empty()) {
+            errorOut = hashError;
+            return false;
+        }
         ArtifactInfo info;
         info.path = relativePath.generic_string();  // generic_string 统一 '/'
         info.sizeBytes = it->file_size();
         info.sha256 = hash;
+        info.sm3 = sm3;
         info.mtimeUtc = Iso8601FromFileTime(it->last_write_time());
-        artifacts.push_back(std::move(info));
+        outArtifacts.push_back(std::move(info));
     }
-    std::sort(artifacts.begin(), artifacts.end(),
+    std::sort(outArtifacts.begin(), outArtifacts.end(),
               [](const ArtifactInfo& a, const ArtifactInfo& b) {
                   return a.path < b.path;
               });
+    return true;
+}
+
+bool WriteManifest(const std::filesystem::path& outDir,
+                   const ManifestMeta& meta,
+                   std::vector<ArtifactInfo>& outArtifacts,
+                   std::string& errorOut) {
+    std::vector<ArtifactInfo> artifacts;
+    if (!CollectArtifacts(outDir, artifacts, errorOut)) return false;
 
     util::JsonWriter w(true);
     w.BeginObject();
@@ -200,6 +239,12 @@ bool WriteManifest(const std::filesystem::path& outDir,
     w.String(meta.serial);
     w.Key("device_model");
     w.String(meta.deviceModel);
+    w.Key("case_number");
+    w.String(meta.caseNumber);
+    w.Key("officer");
+    w.String(meta.officer);
+    w.Key("unit");
+    w.String(meta.unit);
     w.Key("created_at_utc");
     w.String(Iso8601UtcNow());
     w.Key("files");
@@ -214,6 +259,8 @@ bool WriteManifest(const std::filesystem::path& outDir,
         w.String(artifact.sha256);
         w.Key("mtime_utc");
         w.String(artifact.mtimeUtc);
+        w.Key("sm3");
+        w.String(artifact.sm3);
         w.EndObject();
     }
     w.EndArray();
@@ -259,10 +306,12 @@ bool AppendCustody(const std::filesystem::path& outDir,
         const std::string canonical = SerializeCustodyRecord(
             0, std::string(kGenesisPrevHashLength, '0'), timestampUtc,
             "chain_genesis", operatorName, meta.toolVersion, "", "", "", "",
-            {});
+            {}, "", "", "");
         const std::string hash =
             ComputeRecordHash(std::string(kGenesisPrevHashLength, '0'), canonical);
-        file << AppendHashField(canonical, hash) << '\n';
+        const std::string sm3 =
+            ComputeRecordSm3(std::string(kGenesisPrevHashLength, '0'), canonical);
+        file << AppendTailFields(canonical, sm3, hash) << '\n';
         lastHash = hash;
         lastIndex = 0;
     }
@@ -271,9 +320,11 @@ bool AppendCustody(const std::filesystem::path& outDir,
     const std::string canonical = SerializeCustodyRecord(
         lastIndex + 1, lastHash, timestampUtc, "extraction_complete",
         operatorName, meta.toolVersion, meta.command, meta.serial,
-        meta.deviceModel, manifestSha256, artifacts);
+        meta.deviceModel, manifestSha256, artifacts, meta.caseNumber,
+        meta.officer, meta.unit);
     const std::string hash = ComputeRecordHash(lastHash, canonical);
-    file << AppendHashField(canonical, hash) << '\n';
+    const std::string sm3 = ComputeRecordSm3(lastHash, canonical);
+    file << AppendTailFields(canonical, sm3, hash) << '\n';
     if (!file) {
         errorOut = "写入 custody.log 失败";
         return false;
@@ -303,24 +354,47 @@ VerifyReport VerifyChain(const std::filesystem::path& outDir, bool deep) {
         if (line.empty()) continue;
         ++report.entries;
 
-        // 1) 提取行尾 hash 字段并还原 canonical
-        const std::string marker = ",\"hash\":\"";
-        const auto pos = line.rfind(marker);
-        if (pos == std::string::npos ||
-            line.size() < pos + marker.size() + kSha256HexLength + 1) {
+        // 1) 提取行尾 hash 字段并还原 canonical;
+        //    新记录含 record_sm3 尾部字段(位于 hash 之前,不参与 canonical)
+        const std::string hashMarker = ",\"hash\":\"";
+        const auto hashPos = line.rfind(hashMarker);
+        if (hashPos == std::string::npos ||
+            line.size() < hashPos + hashMarker.size() + kSha256HexLength + 1) {
             report.issues.push_back("第 " + std::to_string(lineNo) +
                                     " 行格式损坏(缺少 hash 字段)");
             ++report.bad;
             continue;
         }
         const std::string recordedHash =
-            line.substr(pos + marker.size(), kSha256HexLength);
-        const std::string canonical = line.substr(0, pos) + "}";
+            line.substr(hashPos + hashMarker.size(), kSha256HexLength);
+
+        std::string canonical;
+        std::string recordedSm3;
+        const std::string sm3Marker = ",\"record_sm3\":\"";
+        const auto sm3Pos = line.find(sm3Marker);
+        if (sm3Pos != std::string::npos &&
+            line.size() >= sm3Pos + sm3Marker.size() + kSha256HexLength) {
+            canonical = line.substr(0, sm3Pos) + "}";
+            recordedSm3 = line.substr(sm3Pos + sm3Marker.size(),
+                                      kSha256HexLength);
+        } else {
+            canonical = line.substr(0, hashPos) + "}";
+        }
 
         // 2) 重算哈希:prev_hash、字段内容、记录顺序的任何变动都会导致不匹配
         if (ComputeRecordHash(prevHash, canonical) != recordedHash) {
             report.issues.push_back("第 " + std::to_string(lineNo) +
                                     " 行哈希不匹配(记录被篡改或顺序错乱)");
+            ++report.bad;
+        }
+
+        // 2.5) 国密 SM3 双哈希锚点校验(旧记录无此字段,跳过)。
+        //      注意:SM3 同样基于本记录自己的 prev_hash(上一记录的 hash),
+        //      因此必须在 prevHash 推进之前校验
+        if (!recordedSm3.empty() &&
+            ComputeRecordSm3(prevHash, canonical) != recordedSm3) {
+            report.issues.push_back("第 " + std::to_string(lineNo) +
+                                    " 行 SM3 锚点不匹配(记录被篡改?)");
             ++report.bad;
         }
         prevHash = recordedHash;

@@ -16,6 +16,14 @@ struct ParsedArgs {
     bool deepFlag = false;   // --deep(verify 子命令用)
     bool helpFlag = false;   // -h / --help
     bool versionFlag = false;  // -V / --version
+    // 案件上下文(写入 manifest/custody;case-new 子命令必填 case)
+    std::string caseNumber;  // --case
+    std::string officer;     // --officer
+    std::string unit;        // --unit
+    // 分析类子命令参数
+    std::string dictPath;    // --dict(scan-keywords/report 用)
+    std::string hashListPath;  // --hash-list(match-hashes/report 用)
+    std::string tsaUrl;      // --tsa(timestamp 子命令用)
     std::vector<std::string> positional;  // 位置参数(如 connect <ip>)
 };
 
